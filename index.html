@@ -842,7 +842,6 @@
                 box-shadow 0.22s ease;
         }
 
-        /* Crisp inline SVG instead of the original paper-plane font icon */
         .send-button i {
             display: none;
         }
@@ -1029,10 +1028,6 @@
             transform: scale(0.88);
         }
 
-        /*
-           Give messages and the scroll button more clearance when the
-           reply or attachment bars increase the composer's height.
-        */
         body:has(#replyingToBar.show) .chat-box,
         body:has(#fileInfoBar.show) .chat-box {
             padding-bottom: calc(184px + env(safe-area-inset-bottom));
@@ -2024,7 +2019,7 @@
         chatBox.addEventListener('scroll', () => {
             const nearBottom = chatBox.scrollHeight - chatBox.scrollTop - chatBox.clientHeight < 300;
             scrollDownBtn.classList.toggle('show', !nearBottom);
-        });
+        }, { passive: true });
         scrollDownBtn.onclick = () => scrollBottom(true);
 
         document.getElementById('modalContainer').addEventListener('click', (e) => {
@@ -2099,16 +2094,173 @@
         n._t = setTimeout(() => n.classList.remove('show'), 2000);
     }
 
-    // --- Voice Logic ---
+    // --- Cross-Platform Zero-FPS-Drop Voice Logic (iOS Safari + Android Chrome) ---
+    const MP3_WORKER_SRC = `
+        self.onmessage = function(e) {
+            try {
+                if (!self.lamejs) {
+                    importScripts('https://cdn.jsdelivr.net/npm/lamejs@1.2.1/lame.min.js');
+                }
+                const { ch0, ch1, sampleRate } = e.data;
+                const len = ch0.length;
+                const samples = new Int16Array(len);
+                for (let i = 0; i < len; i++) {
+                    const raw = ch1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i];
+                    const s = raw < -1 ? -1 : raw > 1 ? 1 : raw;
+                    samples[i] = s < 0 ? (s * 0x8000) : (s * 0x7FFF);
+                }
+                const encoder = new self.lamejs.Mp3Encoder(1, sampleRate, 128);
+                const mp3Chunks = [];
+                const blockSize = 1152;
+                for (let i = 0; i < len; i += blockSize) {
+                    const buf = encoder.encodeBuffer(samples.subarray(i, i + blockSize));
+                    if (buf.length > 0) mp3Chunks.push(buf);
+                }
+                const end = encoder.flush();
+                if (end.length > 0) mp3Chunks.push(end);
+                const blob = new Blob(mp3Chunks, { type: 'audio/mp3' });
+                self.postMessage({ ok: true, blob });
+            } catch (err) {
+                self.postMessage({ ok: false, error: String(err) });
+            }
+        };
+    `;
+
+    function pickAudioMime() {
+        if (typeof MediaRecorder === 'undefined' || !MediaRecorder.isTypeSupported) return '';
+        const candidates = [
+            'audio/mp4;codecs=mp4a.40.2', // Native AAC on iOS Safari (.m4a)
+            'audio/webm;codecs=opus',     // Chrome Android -> Worker encodes to .mp3
+            'audio/ogg;codecs=opus',      // Firefox -> Worker encodes to .mp3
+            'audio/mp4',                  // Older Safari fallback
+            'audio/webm'
+        ];
+        return candidates.find(t => MediaRecorder.isTypeSupported(t)) || '';
+    }
+
+    async function encodeMp3OffThread(blob) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx || typeof Worker === 'undefined') throw new Error('No Worker/AudioContext');
+
+        const ctx = new AudioCtx();
+        let audioBuf;
+        try {
+            const arrayBuf = await blob.arrayBuffer();
+            audioBuf = await ctx.decodeAudioData(arrayBuf);
+        } finally {
+            ctx.close().catch(() => {});
+        }
+
+        const ch0 = new Float32Array(audioBuf.getChannelData(0));
+        const ch1 = audioBuf.numberOfChannels > 1 ? new Float32Array(audioBuf.getChannelData(1)) : null;
+        const transfer = ch1 ? [ch0.buffer, ch1.buffer] : [ch0.buffer];
+
+        return new Promise((resolve, reject) => {
+            const workerUrl = URL.createObjectURL(new Blob([MP3_WORKER_SRC], { type: 'application/javascript' }));
+            const worker = new Worker(workerUrl);
+
+            const cleanup = () => {
+                worker.terminate();
+                URL.revokeObjectURL(workerUrl);
+            };
+
+            worker.onmessage = (e) => {
+                cleanup();
+                if (e.data && e.data.ok) resolve(e.data.blob);
+                else reject(new Error((e.data && e.data.error) || 'Worker MP3 encode failed'));
+            };
+            worker.onerror = (err) => {
+                cleanup();
+                reject(err);
+            };
+
+            worker.postMessage({ ch0, ch1, sampleRate: audioBuf.sampleRate }, transfer);
+        });
+    }
+
     async function toggleRecording() {
         if (!isRecording) {
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                showToast('Voice requires HTTPS & mic support', 'fas fa-microphone-slash');
+                return;
+            }
             try {
-                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-                mediaRecorder = new MediaRecorder(stream);
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        echoCancellation: false,
+                        autoGainControl: false,
+                        noiseSuppression: true,
+                        channelCount: 1,
+                        sampleRate: 48000
+                    }
+                });
+
+                const preferredMime = pickAudioMime();
+                const options = { audioBitsPerSecond: 128000 };
+                if (preferredMime) options.mimeType = preferredMime;
+
+                try {
+                    mediaRecorder = new MediaRecorder(stream, options);
+                } catch {
+                    mediaRecorder = new MediaRecorder(stream);
+                }
+
+                const actualMime = mediaRecorder.mimeType || preferredMime || '';
                 audioChunks = [];
                 isCancelled = false;
 
-                mediaRecorder.start();
+                mediaRecorder.addEventListener("dataavailable", event => {
+                    if (event.data && event.data.size > 0) audioChunks.push(event.data);
+                });
+
+                mediaRecorder.addEventListener("stop", async () => {
+                    clearInterval(recInterval);
+                    stream.getTracks().forEach(t => t.stop());
+
+                    const elapsedMs = Date.now() - recStart;
+                    const durationSec = Math.max(1, Math.round(elapsedMs / 1000));
+                    const tooShort = elapsedMs < 450;
+
+                    isRecording = false;
+                    micBtn.disabled = false;
+                    micBtn.classList.remove('recording');
+                    messageInput.style.display = 'block';
+                    recordingUI.style.display = 'none';
+
+                    if (isCancelled || audioChunks.length === 0 || tooShort) {
+                        if (tooShort && !isCancelled) showToast('Speak a bit longer', 'fas fa-microphone');
+                        return;
+                    }
+
+                    const rawType = mediaRecorder.mimeType || actualMime || 'audio/mp4';
+                    let finalBlob = new Blob(audioChunks, { type: rawType });
+                    let fileName = 'voice.m4a';
+
+                    const isNativeAacMp4 = rawType.includes('mp4') && !rawType.includes('opus');
+                    if (isNativeAacMp4) {
+                        fileName = 'voice.m4a';
+                    } else {
+                        try {
+                            finalBlob = await encodeMp3OffThread(finalBlob);
+                            fileName = 'voice.mp3';
+                        } catch (err) {
+                            console.warn('Off-thread MP3 encode skipped, sending native:', err);
+                            fileName = rawType.includes('ogg') ? 'voice.ogg'
+                                : rawType.includes('mp4') ? 'voice.m4a'
+                                : 'voice.webm';
+                        }
+                    }
+
+                    sendVoice(finalBlob, fileName, durationSec);
+                });
+
+                try {
+                    mediaRecorder.start();
+                } catch {
+                    mediaRecorder = new MediaRecorder(stream);
+                    mediaRecorder.start();
+                }
+
                 isRecording = true;
                 recStart = Date.now();
                 recTimeEl.textContent = '0:00';
@@ -2120,42 +2272,38 @@
                 micBtn.classList.add('recording');
                 messageInput.style.display = 'none';
                 recordingUI.style.display = 'flex';
-
-                mediaRecorder.addEventListener("dataavailable", event => {
-                    audioChunks.push(event.data);
-                });
-
-                mediaRecorder.addEventListener("stop", () => {
-                    clearInterval(recInterval);
-                    if (!isCancelled) {
-                        const audioBlob = new Blob(audioChunks, { type: 'audio/mp3' });
-                        sendVoice(audioBlob);
-                    }
-                    isRecording = false;
-                    micBtn.classList.remove('recording');
-                    messageInput.style.display = 'block';
-                    recordingUI.style.display = 'none';
-                    stream.getTracks().forEach(t => t.stop());
-                });
-
             } catch (err) {
                 showToast('Microphone access denied', 'fas fa-microphone-slash');
             }
         } else {
-            mediaRecorder.stop();
+            if (mediaRecorder && mediaRecorder.state === 'recording') {
+                micBtn.disabled = true;
+                setTimeout(() => {
+                    if (mediaRecorder && mediaRecorder.state === 'recording') {
+                        mediaRecorder.stop();
+                    } else {
+                        micBtn.disabled = false;
+                    }
+                }, 150);
+            }
         }
     }
 
     function cancelRecording() {
         if (mediaRecorder && isRecording) {
             isCancelled = true;
-            mediaRecorder.stop();
+            if (mediaRecorder.state === 'recording') mediaRecorder.stop();
         }
     }
 
-    async function sendVoice(blob) {
+    async function sendVoice(blob, fileName = 'voice.mp3', durationSec = 1) {
         const tempId = Date.now().toString();
         const url = URL.createObjectURL(blob);
+
+        const replyParam = activeReplyMessage && activeReplyMessage.telegramMessageId
+            ? { message_id: activeReplyMessage.telegramMessageId }
+            : null;
+        const currentReplyId = activeReplyMessage ? activeReplyMessage.id : null;
 
         const msg = {
             id: tempId,
@@ -2163,7 +2311,7 @@
             mediaUrl: url,
             mediaType: 'voice',
             timestamp: Date.now(),
-            replyTo: activeReplyMessage ? activeReplyMessage.id : null,
+            replyTo: currentReplyId,
             reactions: {}
         };
 
@@ -2173,23 +2321,40 @@
         chatBox.appendChild(createMsgEl(msg, true, grouped));
         scrollBottom(true);
 
+        activeReplyMessage = null;
+        document.getElementById('replyingToBar').classList.remove('show');
+
         const formData = new FormData();
         formData.append("chat_id", CHAT_ID);
-        formData.append("voice", blob, "voice.mp3");
+        formData.append("voice", blob, fileName);
+        formData.append("duration", durationSec);
+        if (replyParam) formData.append("reply_parameters", JSON.stringify(replyParam));
 
         try {
             const res = await fetch(`https://api.telegram.org/bot${TOKEN}/sendVoice`, {
-                method: "POST", body: formData
+                method: "POST",
+                body: formData
             });
             const d = await res.json();
             if (d.ok) {
                 const m = chatHistory.find(x => x.id === tempId);
-                if (m) { m.telegramMessageId = d.result.message_id; saveChatHistory(); updateTick(m); }
+                if (m) {
+                    m.telegramMessageId = d.result.message_id;
+                    const fileObj = d.result.voice || d.result.audio || d.result.document;
+                    if (fileObj && fileObj.file_id) {
+                        try {
+                            const fr = await fetch(`https://api.telegram.org/bot${TOKEN}/getFile?file_id=${fileObj.file_id}`);
+                            const fd = await fr.json();
+                            if (fd.ok) {
+                                m.mediaUrl = `https://api.telegram.org/file/bot${TOKEN}/${fd.result.file_path}`;
+                            }
+                        } catch {}
+                    }
+                    saveChatHistory();
+                    updateTick(m);
+                }
             }
         } catch (e) { console.error(e); }
-
-        activeReplyMessage = null;
-        document.getElementById('replyingToBar').classList.remove('show');
     }
 
     // --- Reaction Logic ---
@@ -2341,8 +2506,8 @@
 
         if (msg.mediaUrl) {
             if (msg.mediaType === 'image') content += `<img src="${msg.mediaUrl}" class="media" draggable="false" onclick="event.stopPropagation();viewImg('${msg.mediaUrl}')">`;
-            else if (msg.mediaType === 'video') content += `<video src="${msg.mediaUrl}" class="media-video" controls></video>`;
-            else if (msg.mediaType === 'voice') content += `<audio src="${msg.mediaUrl}" controls></audio>`;
+            else if (msg.mediaType === 'video') content += `<video src="${msg.mediaUrl}" class="media-video" controls preload="metadata" playsinline></video>`;
+            else if (msg.mediaType === 'voice') content += `<audio src="${msg.mediaUrl}" controls preload="metadata"></audio>`;
             else content += `<div class="doc-chip"><div class="doc-ic"><i class="fas fa-file-alt"></i></div><div style="min-width:0"><div class="doc-name">${msg.fileName || 'File'}</div><div class="doc-sub">Document</div></div></div>`;
         }
 
@@ -2611,7 +2776,7 @@
         if (m) {
             activeReplyMessage = m;
             document.getElementById('replyingToUser').textContent = nameFor(m.sender);
-            
+
             let txt = m.text || '';
             const thumbContainer = document.getElementById('replyingToThumb');
             thumbContainer.innerHTML = '';
